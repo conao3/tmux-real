@@ -1,4 +1,8 @@
-# tmux-real
+<p align="center"><img src="docs/assets/banner.png" alt="tmux-real: Posts your tmux panes to a private gist when you miss a challenge" width="880"></p>
+<p align="center"><strong>Posts your tmux panes to a private gist when you miss a challenge</strong></p>
+<p align="center"><a href="LICENSE"><img src="https://img.shields.io/github/license/conao3/tmux-real" alt="License"></a> <a href="https://github.com/conao3/tmux-real/stargazers"><img src="https://img.shields.io/github/stars/conao3/tmux-real?style=flat" alt="GitHub stars"></a></p>
+<p align="center"><a href="#install">Install</a> | <a href="#commands">Commands</a> | <a href="#configuration">Configuration</a> | <a href="#origins">Origins</a></p>
+<h1>tmux-real</h1>
 
 `tmux-real` is a tmux parody tool that periodically challenges a session: skip it in time, or the current viewport of every pane in the target session gets posted to a secret GitHub Gist.
 
