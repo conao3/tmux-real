@@ -3,6 +3,9 @@ use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
+#[cfg(unix)]
+use std::os::unix::fs::OpenOptionsExt;
+
 use anyhow::{Context, Result};
 use chrono::{DateTime, FixedOffset};
 use fs2::FileExt;
@@ -21,6 +24,8 @@ pub struct StateFile {
     pub scheduler_running: bool,
     pub scheduler_pid: Option<u32>,
     pub target_session: Option<String>,
+    pub target_session_id: Option<String>,
+    pub challenge_pid: Option<u32>,
     pub active_challenge: bool,
     pub posting: bool,
     pub stop_requested: bool,
@@ -41,10 +46,7 @@ pub struct LockedState {
 impl StatePaths {
     pub fn for_socket(socket_path: &str) -> Result<Self> {
         let socket_hash = socket_hash(socket_path);
-        Self::for_hash(&socket_hash)
-    }
 
-    pub fn for_hash(socket_hash: &str) -> Result<Self> {
         let dir = state_home().join("tmux-real");
         fs::create_dir_all(&dir)
             .with_context(|| format!("failed to create state dir {}", dir.display()))?;
@@ -91,19 +93,31 @@ impl LockedState {
     pub fn save(&self) -> Result<()> {
         let raw =
             serde_json::to_string_pretty(&self.state).context("failed to serialize state file")?;
-        fs::write(&self.paths.state_path, raw).with_context(|| {
+        let dir = self
+            .paths
+            .state_path
+            .parent()
+            .context("state path has no parent")?;
+        let mut file = tempfile::NamedTempFile::new_in(dir)
+            .context("failed to create temporary state file")?;
+        file.write_all(raw.as_bytes())
+            .context("failed to write temporary state file")?;
+        file.persist(&self.paths.state_path).with_context(|| {
             format!(
                 "failed to write state file {}",
                 self.paths.state_path.display()
             )
-        })
+        })?;
+        Ok(())
     }
 }
 
 pub fn log_event(paths: &StatePaths, message: &str) -> Result<()> {
-    let mut file = OpenOptions::new()
-        .create(true)
-        .append(true)
+    let mut options = OpenOptions::new();
+    options.create(true).append(true);
+    #[cfg(unix)]
+    options.mode(0o600);
+    let mut file = options
         .open(&paths.log_path)
         .with_context(|| format!("failed to open log file {}", paths.log_path.display()))?;
     writeln!(file, "{message}")
@@ -121,7 +135,7 @@ pub fn socket_hash(socket_path: &str) -> String {
 }
 
 fn state_home() -> PathBuf {
-    if let Some(path) = env::var_os("XDG_STATE_HOME") {
+    if let Some(path) = env::var_os("XDG_STATE_HOME").filter(|p| Path::new(p).is_absolute()) {
         return PathBuf::from(path);
     }
 
@@ -134,7 +148,18 @@ fn state_home() -> PathBuf {
 
 #[cfg(test)]
 mod tests {
-    use super::socket_hash;
+    use super::{socket_hash, StateFile};
+
+    #[test]
+    fn reads_state_written_before_owner_fields_were_added() {
+        let mut stored = serde_json::to_value(StateFile::default()).unwrap();
+        let fields = stored.as_object_mut().unwrap();
+        fields.remove("target_session_id");
+        fields.remove("challenge_pid");
+        let loaded: StateFile = serde_json::from_value(stored).unwrap();
+        assert!(loaded.target_session_id.is_none());
+        assert!(loaded.challenge_pid.is_none());
+    }
 
     #[test]
     fn socket_hash_is_stable() {

@@ -1,13 +1,24 @@
 #!/usr/bin/env bash
 
-set -eu
+set -euo pipefail
+
+tmux_command() {
+  if [[ ${TMUX-} == *,*,* ]]; then
+    local socket_and_pid="${TMUX%,*}"
+    tmux -S "${socket_and_pid%,*}" "$@"
+  else
+    tmux "$@"
+  fi
+}
 
 set_default() {
   local name="$1"
   local value="$2"
 
-  if [ -z "$(tmux show-option -gqv "$name")" ]; then
-    tmux set-option -gq "$name" "$value"
+  local current
+  current=$(tmux_command show-option -gqv "$name")
+  if [ -z "$current" ]; then
+    tmux_command set-option -gq "$name" "$value"
   fi
 }
 

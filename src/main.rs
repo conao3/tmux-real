@@ -17,6 +17,8 @@ struct Cli {
 #[derive(Debug, Subcommand)]
 enum Command {
     Init,
+    /// Validate configuration locally without capturing or posting.
+    Check,
     Status,
     Once,
     Start,
@@ -33,7 +35,7 @@ struct DaemonArgs {
     #[arg(long)]
     socket_path: String,
     #[arg(long)]
-    socket_hash: String,
+    server_pid: u32,
     #[arg(long)]
     target_session: String,
 }
@@ -42,6 +44,7 @@ fn main() {
     let cli = Cli::parse();
     let result = match cli.command {
         Command::Init => app::cmd_init(),
+        Command::Check => app::cmd_check(),
         Command::Status => app::cmd_status(),
         Command::Once => app::cmd_once(),
         Command::Start => app::cmd_start(),
@@ -49,7 +52,7 @@ fn main() {
         Command::Stop => app::cmd_stop(),
         Command::PostNow => app::cmd_post_now(),
         Command::Daemon(args) => {
-            app::cmd_daemon(args.socket_path, args.socket_hash, args.target_session)
+            app::cmd_daemon(args.socket_path, args.server_pid, args.target_session)
         }
     };
 

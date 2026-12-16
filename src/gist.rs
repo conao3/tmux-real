@@ -1,3 +1,4 @@
+use std::ffi::OsStr;
 use std::path::Path;
 use std::process::Command;
 
@@ -36,13 +37,14 @@ pub fn create_secret_gist(gh_path: &str, file: &Path, description: &str) -> Resu
     Ok(url.to_owned())
 }
 
-pub fn gist_create_args(file: &Path, description: &str) -> Vec<String> {
-    vec![
-        "gist".to_owned(),
-        "create".to_owned(),
-        file.to_string_lossy().into_owned(),
-        "-d".to_owned(),
-        description.to_owned(),
+fn gist_create_args<'a>(file: &'a Path, description: &'a str) -> [&'a OsStr; 6] {
+    [
+        OsStr::new("gist"),
+        OsStr::new("create"),
+        OsStr::new("-d"),
+        OsStr::new(description),
+        OsStr::new("--"),
+        file.as_os_str(),
     ]
 }
 
@@ -73,7 +75,7 @@ mod tests {
         let args = gist_create_args(Path::new("/tmp/example.txt"), "desc");
         assert_eq!(
             args,
-            vec!["gist", "create", "/tmp/example.txt", "-d", "desc"]
+            ["gist", "create", "-d", "desc", "--", "/tmp/example.txt"]
         );
     }
 }

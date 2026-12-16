@@ -16,6 +16,7 @@
           pname = "tmux-real";
           version = "0.1.0";
           src = ./.;
+          nativeCheckInputs = [ pkgs.tmux ];
           cargoLock = {
             lockFile = ./Cargo.lock;
           };

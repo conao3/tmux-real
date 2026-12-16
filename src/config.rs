@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 
-use anyhow::{Context, Result};
+use anyhow::{ensure, Context, Result};
 use regex::Regex;
 
 use crate::tmux::TmuxClient;
@@ -18,6 +18,7 @@ const DEFAULT_INTERVAL_MINUTES: &str = "60";
 const DEFAULT_JITTER_MINUTES: &str = "15";
 const DEFAULT_GRACE_SECONDS: &str = "120";
 const DEFAULT_GH_PATH: &str = "gh";
+const MAX_DELAY_SECONDS: u64 = 100 * 366 * 24 * 60 * 60;
 
 #[derive(Debug, Clone)]
 pub struct RuntimeConfig {
@@ -57,6 +58,7 @@ impl RuntimeConfig {
             tmux.option_or_default(OPTION_GRACE_SECONDS, DEFAULT_GRACE_SECONDS)?,
             OPTION_GRACE_SECONDS,
         )?;
+        validate_timing(interval_minutes, jitter_minutes, grace_seconds)?;
         let gh_path = tmux.option_or_default(OPTION_GH_PATH, DEFAULT_GH_PATH)?;
         let redact_patterns =
             compile_patterns(&tmux.option_or_default(OPTION_REDACT_PATTERNS, "")?)?;
@@ -77,8 +79,24 @@ impl RuntimeConfig {
     }
 }
 
+fn validate_timing(interval: u64, jitter: u64, grace: u64) -> Result<()> {
+    ensure!(
+        interval
+            .checked_add(jitter)
+            .is_some_and(|minutes| minutes <= MAX_DELAY_SECONDS / 60),
+        "{OPTION_INTERVAL_MINUTES} plus {OPTION_JITTER_MINUTES} must be at most {} minutes",
+        MAX_DELAY_SECONDS / 60
+    );
+    ensure!(
+        grace <= MAX_DELAY_SECONDS,
+        "{OPTION_GRACE_SECONDS} must be at most {MAX_DELAY_SECONDS} seconds"
+    );
+    Ok(())
+}
+
 fn parse_u64(raw: String, option: &str) -> Result<u64> {
-    raw.parse::<u64>()
+    raw.trim()
+        .parse::<u64>()
         .with_context(|| format!("failed to parse {option} as u64: {raw}"))
 }
 
@@ -101,7 +119,14 @@ fn parse_csv_set(raw: &str) -> HashSet<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{compile_patterns, parse_csv_set};
+    use super::{compile_patterns, parse_csv_set, validate_timing};
+
+    #[test]
+    fn rejects_timing_overflows() {
+        assert!(validate_timing(u64::MAX, 1, 0).is_err());
+        assert!(validate_timing(1, 0, u64::MAX).is_err());
+        assert!(validate_timing(0, 0, 0).is_ok());
+    }
 
     #[test]
     fn parse_csv_set_ignores_empty_segments() {

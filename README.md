@@ -8,7 +8,7 @@
 
 The CLI is written in Rust. The tmux side is a thin TPM-compatible entrypoint plus tmux global user options.
 
-An actual `tmux-real` post: <https://gist.github.com/conao3/cc3668de9a4435862aaa8242775da0ab> (posts are created as private gists; if you want one to be public, change its visibility yourself)
+Secret GitHub gists are unlisted, not access-controlled. Anyone with the URL can read the capture. Set exclusions and redaction before starting the scheduler, and keep sensitive material out of the target session.
 
 ## Development
 
@@ -24,11 +24,15 @@ Build:
 cargo build
 ```
 
-Run tests:
+Run tests and lint:
 
 ```sh
 cargo test
+cargo fmt --check
+cargo clippy --all-targets -- -D warnings
 ```
+
+The integration tests use isolated tmux sockets and a local fake GitHub CLI. They do not contact GitHub or use your active tmux server.
 
 ## Install
 
@@ -69,7 +73,15 @@ Initialize defaults for the current tmux server:
 tmux-real init
 ```
 
-Start the scheduler for the current session:
+Validate the current server’s options and check that the configured GitHub CLI executable exists:
+
+```sh
+tmux-real check
+```
+
+This does not run the GitHub CLI, check authentication, capture panes, or write state.
+
+Start the scheduler for the session that created the calling pane:
 
 ```sh
 tmux-real start
@@ -105,6 +117,8 @@ Inspect state:
 tmux-real status
 ```
 
+Session-specific commands must run inside a tmux pane. The scheduler follows the same session through renames, but stops if the session or tmux server is replaced. Skip or stop before posting begins to prevent the current upload; stopping after posting begins only prevents future challenges.
+
 ## Configuration
 
 Configuration is stored in tmux global user options:
@@ -125,6 +139,10 @@ set -g @tmux-real-interval-minutes 30
 set -g @tmux-real-grace-seconds 90
 set -g @tmux-real-redact-patterns 'ghp_[A-Za-z0-9]+||AIza[0-9A-Za-z_-]+'
 ```
+
+List exclusions are comma-separated: session names, window indexes such as `0`, and pane IDs such as `%2`, respectively. Redaction is configured with Rust regular expressions separated by `||` and applies to pane text and uploaded metadata (session, host, window and pane names). The tmux socket path is not uploaded, and no gist is created if every pane is excluded. The scheduler reads the current exclusions and redaction rules again when the countdown expires.
+
+Timing values must be nonnegative integers. Interval plus jitter and the grace period are each limited to 36,600 days to prevent overflow. A jittered interval shorter than one second is rounded up to one second.
 
 ## Origins
 
