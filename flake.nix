@@ -17,6 +17,8 @@
           version = "0.1.0";
           src = ./.;
           nativeCheckInputs = [ pkgs.tmux ];
+          # tmux needs a UTF-8 locale to print pane metadata in the sandbox.
+          preCheck = "export LC_ALL=C.UTF-8";
           cargoLock = {
             lockFile = ./Cargo.lock;
           };
