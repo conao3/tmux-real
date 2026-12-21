@@ -40,7 +40,7 @@ jobs:
       - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
-      - uses: cachix/install-nix-action@v32.1.0
+      - uses: cachix/install-nix-action@v32.1.1
       - name: Choose version
         id: version
         env:
@@ -139,7 +139,7 @@ jobs:
             404) echo "publish=true" >> "$GITHUB_OUTPUT" ;;
             *) echo "::error::crates.io returned HTTP $status"; exit 1 ;;
           esac
-      - uses: cachix/install-nix-action@v32.1.0
+      - uses: cachix/install-nix-action@v32.1.1
         if: steps.registry.outputs.publish == 'true'
       - name: Prepare the development shell
         if: steps.registry.outputs.publish == 'true'
