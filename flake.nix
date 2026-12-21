@@ -14,7 +14,7 @@
       {
         packages.default = pkgs.rustPlatform.buildRustPackage {
           pname = "tmux-real";
-          version = "0.1.0";
+          version = "0.1.1";
           src = ./.;
           nativeCheckInputs = [ pkgs.tmux ];
           # tmux needs a UTF-8 locale to print pane metadata in the sandbox.

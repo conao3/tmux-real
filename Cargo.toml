@@ -1,6 +1,6 @@
 [package]
 name = "tmux-real"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 description = "A tmux parody tool that posts pane viewports to a secret GitHub Gist if you miss the countdown"
 license = "Apache-2.0"
