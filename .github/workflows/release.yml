@@ -1,0 +1,167 @@
+name: Release
+on:
+  workflow_dispatch:
+    inputs:
+      version_bump:
+        description: Version bump type
+        required: true
+        type: choice
+        options:
+          - patch
+          - minor
+          - major
+permissions:
+  contents: read
+concurrency:
+  group: release
+env:
+  CRATE: tmux-real
+  VERSION_FILES: Cargo.toml Cargo.lock flake.nix
+  DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+defaults:
+  run:
+    shell: bash
+jobs:
+  check:
+    name: Bump version
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - name: Require the default branch
+        run: |
+          if [[ "$GITHUB_REF" != "refs/heads/$DEFAULT_BRANCH" ]]; then
+            echo "::error::Dispatch the release workflow from $DEFAULT_BRANCH."
+            exit 1
+          fi
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: cachix/install-nix-action@v32.1.0
+      - name: Choose version
+        id: version
+        env:
+          BUMP: ${{ inputs.version_bump }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          current=$(nix develop --command cargo metadata --locked --no-deps --format-version 1 | jq -er '.packages[] | select(.name == env.CRATE) | .version')
+          IFS=. read -r major minor patch <<< "$current"
+          case "$BUMP" in
+            major) version="$((major + 1)).0.0" ;;
+            minor) version="$major.$((minor + 1)).0" ;;
+            patch) version="$major.$minor.$((patch + 1))" ;;
+          esac
+          existing=$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/v$version" --jq "[.[] | select(.ref == \"refs/tags/v$version\")] | length")
+          if [[ "$existing" != 0 ]]; then
+            echo "::error::Tag v$version already exists."
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - name: Commit version bump
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          sed -i "0,/^version = \".*\"/s//version = \"$VERSION\"/" Cargo.toml
+          sed -i -E "s/^([[:space:]]*)version = \".*\";/\1version = \"$VERSION\";/" flake.nix
+          nix develop --command cargo update --workspace
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          read -ra files <<< "$VERSION_FILES"
+          git commit -m "Bump version to $VERSION" -- "${files[@]}"
+      - name: Verify crate
+        run: nix develop --command cargo publish --locked --dry-run
+      - name: Bundle the version commit
+        run: git bundle create "$RUNNER_TEMP/release.bundle" "$GITHUB_SHA..HEAD"
+      - uses: actions/upload-artifact@v7.0.2
+        with:
+          name: release-bundle
+          path: ${{ runner.temp }}/release.bundle
+          retention-days: 1
+
+  tag:
+    name: Push commit and tag
+    needs: [check]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/download-artifact@v8.0.2
+        with:
+          name: release-bundle
+          path: ${{ runner.temp }}
+      - name: Push commit and tag
+        env:
+          VERSION: ${{ needs.check.outputs.version }}
+        run: |
+          git fetch "$RUNNER_TEMP/release.bundle" HEAD
+          commit=$(git rev-parse FETCH_HEAD)
+          if [[ "$(git show -s --format=%P "$commit")" != "$GITHUB_SHA" ]]; then
+            echo "::error::The version commit is not a child of $GITHUB_SHA."
+            exit 1
+          fi
+          read -ra allowed <<< "$VERSION_FILES"
+          exclusions=()
+          for file in "${allowed[@]}"; do
+            exclusions+=(":(exclude,literal)$file")
+          done
+          git diff --exit-code --no-renames "$GITHUB_SHA" "$commit" -- . "${exclusions[@]}"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -a "v$VERSION" -m "$CRATE v$VERSION" "$commit"
+          git push --atomic origin "$commit:refs/heads/$DEFAULT_BRANCH" "refs/tags/v$VERSION"
+
+  publish:
+    name: Publish to crates.io
+    needs: [check, tag]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          ref: v${{ needs.check.outputs.version }}
+          persist-credentials: false
+      - name: Check crates.io for this version
+        id: registry
+        env:
+          VERSION: ${{ needs.check.outputs.version }}
+        run: |
+          status=$(curl -sS -o /dev/null -w '%{http_code}' -A "$GITHUB_REPOSITORY release" "https://crates.io/api/v1/crates/$CRATE/$VERSION")
+          case "$status" in
+            200) echo "Already published $CRATE $VERSION" ;;
+            404) echo "publish=true" >> "$GITHUB_OUTPUT" ;;
+            *) echo "::error::crates.io returned HTTP $status"; exit 1 ;;
+          esac
+      - uses: cachix/install-nix-action@v32.1.0
+        if: steps.registry.outputs.publish == 'true'
+      - name: Prepare the development shell
+        if: steps.registry.outputs.publish == 'true'
+        run: nix develop --command true
+      - uses: rust-lang/crates-io-auth-action@v1.0.6
+        if: steps.registry.outputs.publish == 'true'
+        id: auth
+      - name: Publish crate
+        if: steps.registry.outputs.publish == 'true'
+        run: nix develop --command cargo publish --locked
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+
+  github-release:
+    name: Create GitHub Release
+    needs: [check, publish]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.check.outputs.version }}
+        run: gh release create "v$VERSION" --repo "$GITHUB_REPOSITORY" --verify-tag --title "$CRATE v$VERSION" --generate-notes
