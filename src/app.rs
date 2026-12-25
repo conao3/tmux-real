@@ -39,7 +39,7 @@ pub fn cmd_status() -> Result<()> {
     tmux.verify_server()?;
     let paths = StatePaths::for_socket(tmux.socket_path())?;
     let mut locked = LockedState::open(&paths)?;
-    normalize_stale_state(&mut locked.state);
+    normalize_stale_state(&mut locked.state, tmux.server_pid());
     locked.save()?;
 
     let state = &locked.state;
@@ -81,7 +81,7 @@ pub fn cmd_start() -> Result<()> {
     let paths = StatePaths::for_socket(tmux.socket_path())?;
     let mut locked = LockedState::open(&paths)?;
     let state = &mut locked.state;
-    normalize_stale_state(state);
+    normalize_stale_state(state, tmux.server_pid());
 
     if state.scheduler_running && state.target_session_id.as_deref() == Some(&session.id) {
         return Ok(());
@@ -94,6 +94,7 @@ pub fn cmd_start() -> Result<()> {
     clear_state(state);
     // Hold the state lock across spawning and registration; the child reads it before doing work.
     let mut child = spawn_daemon(&tmux, &session.id)?;
+    state.server_pid = Some(tmux.server_pid());
     state.scheduler_running = true;
     state.scheduler_pid = Some(child.id());
     set_target(state, &session);
@@ -112,12 +113,13 @@ pub fn cmd_once() -> Result<()> {
     let deadline = {
         let mut locked = LockedState::open(&paths)?;
         let state = &mut locked.state;
-        normalize_stale_state(state);
+        normalize_stale_state(state, tmux.server_pid());
         ensure!(
             !is_busy(state),
             "cannot run once while scheduler or challenge is already active or stopping"
         );
         clear_state(state);
+        state.server_pid = Some(tmux.server_pid());
         state.challenge_pid = Some(std::process::id());
         let deadline = begin_challenge(state, &session, config.grace_seconds);
         locked.save()?;
@@ -134,7 +136,7 @@ pub fn cmd_skip() -> Result<()> {
     let paths = StatePaths::for_socket(tmux.socket_path())?;
     let target = {
         let mut locked = LockedState::open(&paths)?;
-        normalize_stale_state(&mut locked.state);
+        normalize_stale_state(&mut locked.state, tmux.server_pid());
         ensure!(locked.state.active_challenge, "no active challenge to skip");
         ensure!(
             !locked.state.posting,
@@ -156,7 +158,7 @@ pub fn cmd_stop() -> Result<()> {
     let paths = StatePaths::for_socket(tmux.socket_path())?;
     let target = {
         let mut locked = LockedState::open(&paths)?;
-        normalize_stale_state(&mut locked.state);
+        normalize_stale_state(&mut locked.state, tmux.server_pid());
         if !locked.state.scheduler_running && !locked.state.active_challenge {
             return locked.save();
         }
@@ -212,6 +214,10 @@ pub fn cmd_daemon(socket_path: String, server_pid: u32, session_id: String) -> R
             &paths,
             &format!("scheduler_failed error={}", summarize_error(error)),
         );
+        tmux.display_message_best_effort(
+            &session_id,
+            &format!("[tmux-real] scheduler stopped: {}", summarize_error(error)),
+        );
     }
     complete_operation(result, clear_operation(&paths, true))
 }
@@ -220,7 +226,7 @@ fn run_daemon(tmux: &TmuxClient, paths: &StatePaths, session_id: &str) -> Result
     loop {
         let next = {
             let locked = LockedState::open(paths)?;
-            if !locked.state.scheduler_running {
+            if !scheduler_is_active(&locked.state) {
                 return Ok(());
             }
             locked
@@ -244,7 +250,7 @@ fn run_daemon(tmux: &TmuxClient, paths: &StatePaths, session_id: &str) -> Result
         ensure_session_allowed(&config, &session.name)?;
         let deadline = {
             let mut locked = LockedState::open(paths)?;
-            if !locked.state.scheduler_running {
+            if !scheduler_is_active(&locked.state) {
                 return Ok(());
             }
             let deadline = begin_challenge(&mut locked.state, &session, config.grace_seconds);
@@ -264,7 +270,7 @@ fn run_daemon(tmux: &TmuxClient, paths: &StatePaths, session_id: &str) -> Result
         }
 
         let mut locked = LockedState::open(paths)?;
-        if !locked.state.scheduler_running {
+        if !scheduler_is_active(&locked.state) {
             return Ok(());
         }
         clear_challenge(&mut locked.state);
@@ -299,6 +305,10 @@ fn run_challenge(
         let should_post = {
             let mut locked = LockedState::open(paths)?;
             let state = &mut locked.state;
+            ensure!(
+                owns_state(state),
+                "another tmux-real process replaced this challenge"
+            );
             // Check stop/skip and claim the deadline under the same lock.
             if state.stop_requested || state.skip_requested {
                 return Ok(());
@@ -363,6 +373,14 @@ fn set_target(state: &mut StateFile, session: &Session) {
     state.target_session = Some(session.name.clone());
 }
 
+fn owns_state(state: &StateFile) -> bool {
+    state.scheduler_pid.or(state.challenge_pid) == Some(std::process::id())
+}
+
+fn scheduler_is_active(state: &StateFile) -> bool {
+    state.scheduler_running && state.scheduler_pid == Some(std::process::id())
+}
+
 fn is_busy(state: &StateFile) -> bool {
     state.scheduler_pid.is_some() || state.active_challenge
 }
@@ -379,6 +397,7 @@ fn clear_challenge(state: &mut StateFile) {
 
 fn clear_state(state: &mut StateFile) {
     clear_challenge(state);
+    state.server_pid = None;
     state.scheduler_running = false;
     state.scheduler_pid = None;
     state.target_session = None;
@@ -422,7 +441,7 @@ fn capture_and_post(
 
     let now = Local::now();
     let session = redact_metadata(&name, config);
-    let host = redact_metadata(&hostname()?, config);
+    let host = redact_metadata(&hostname(tmux)?, config);
     let filename = gist::build_filename(now);
     let description = gist::build_description(&session, &host, now);
     let capture = build_capture_body(tmux, config, session_id, &session, &host)?;
@@ -443,11 +462,16 @@ fn capture_and_post(
         "target session changed during capture"
     );
     let gist_url = gist::create_secret_gist(&config.gh_path, &file_path, &description)?;
-    let mut locked = LockedState::open(paths)?;
-    locked.state.last_gist_url = Some(gist_url.clone());
-    locked.state.last_posted_filename = Some(filename);
-    locked.save()?;
+    record_post(paths, &gist_url, filename)
+        .with_context(|| format!("posted {gist_url} but failed to record it"))?;
     Ok(gist_url)
+}
+
+fn record_post(paths: &StatePaths, gist_url: &str, filename: String) -> Result<()> {
+    let mut locked = LockedState::open(paths)?;
+    locked.state.last_gist_url = Some(gist_url.to_owned());
+    locked.state.last_posted_filename = Some(filename);
+    locked.save()
 }
 
 fn build_capture_body(
@@ -533,17 +557,34 @@ fn ensure_session_allowed(config: &RuntimeConfig, session: &str) -> Result<()> {
 
 fn spawn_daemon(tmux: &TmuxClient, session_id: &str) -> Result<Child> {
     let current_exe = env::current_exe().context("failed to resolve current executable")?;
-    let child = Command::new(current_exe)
+    let mut command = Command::new(current_exe);
+    command
         .arg("__daemon")
         .arg(format!("--socket-path={}", tmux.socket_path()))
-        .arg(format!("--server-pid={}", tmux.server_pid()?))
+        .arg(format!("--server-pid={}", tmux.server_pid()))
         .arg(format!("--target-session={session_id}"))
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .context("failed to spawn tmux-real daemon")?;
-    Ok(child)
+        .stderr(Stdio::null());
+    #[cfg(unix)]
+    detach_from_terminal(&mut command);
+    command.spawn().context("failed to spawn tmux-real daemon")
+}
+
+/// Starts the command in its own session so that signals for the calling pane do not reach it.
+#[cfg(unix)]
+fn detach_from_terminal(command: &mut Command) {
+    use std::os::unix::process::CommandExt;
+
+    // SAFETY: setsid is async-signal-safe and the closure does not allocate.
+    unsafe {
+        command.pre_exec(|| {
+            if libc::setsid() == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
 }
 
 fn next_challenge_at(config: &RuntimeConfig) -> DateTime<FixedOffset> {
@@ -565,31 +606,28 @@ fn now_fixed() -> DateTime<FixedOffset> {
     Local::now().fixed_offset()
 }
 
-fn hostname() -> Result<String> {
+fn hostname(tmux: &TmuxClient) -> Result<String> {
     if let Ok(hostname) = env::var("HOSTNAME") {
         if !hostname.trim().is_empty() {
             return Ok(hostname);
         }
     }
 
-    let output = Command::new("hostname")
-        .output()
-        .context("failed to execute hostname command")?;
-    ensure!(output.status.success(), "hostname command failed");
-    let hostname = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-    ensure!(
-        !hostname.is_empty(),
-        "hostname command returned an empty hostname"
-    );
-    Ok(hostname)
+    tmux.host()
 }
 
 fn normalize_capture(raw: &str) -> String {
-    let stripped = strip_ansi_escapes::strip(raw.as_bytes());
-    let text = String::from_utf8_lossy(&stripped);
-    text.replace("\r\n", "\n")
-        .replace('\r', "\n")
-        .replace('\0', "")
+    raw.lines()
+        .map(|line| {
+            // The escape stripper drops tabs, which would merge the words around them.
+            let fields: Vec<_> = line
+                .split('\t')
+                .map(strip_ansi_escapes::strip_str)
+                .collect();
+            // Joined rows keep trailing cells that carry no text.
+            fields.join("\t").trim_end_matches(' ').to_owned() + "\n"
+        })
+        .collect()
 }
 
 fn redact_capture(mut capture: String, patterns: &[regex::Regex]) -> String {
@@ -625,9 +663,12 @@ fn append_log(paths: &StatePaths, message: &str) {
     }
 }
 
-fn normalize_stale_state(state: &mut StateFile) {
+fn normalize_stale_state(state: &mut StateFile, server_pid: u32) {
     let pid = state.scheduler_pid.or(state.challenge_pid);
-    if pid.is_some_and(|pid| !pid_is_alive(pid))
+    // The recorded PID can belong to an unrelated process once its tmux server is gone.
+    // State without a server PID is judged by its owner alone.
+    if state.server_pid.is_some_and(|pid| pid != server_pid)
+        || pid.is_some_and(|pid| !pid_is_alive(pid))
         || (pid.is_none() && (state.scheduler_running || state.active_challenge))
     {
         clear_state(state);
@@ -656,12 +697,38 @@ mod tests {
     use anyhow::anyhow;
     use regex::Regex;
 
-    use super::{normalize_capture, redact_capture, sanitize_inline, summarize_error};
+    use super::{
+        normalize_capture, normalize_stale_state, redact_capture, sanitize_inline, summarize_error,
+    };
+    use crate::state::StateFile;
+
+    #[test]
+    fn stale_state_is_bound_to_the_tmux_server() {
+        let running = |server_pid| StateFile {
+            server_pid,
+            scheduler_running: true,
+            scheduler_pid: Some(std::process::id()),
+            last_gist_url: Some("url".to_owned()),
+            ..StateFile::default()
+        };
+        for (recorded, survives) in [(Some(7), true), (None, true), (Some(8), false)] {
+            let mut state = running(recorded);
+            normalize_stale_state(&mut state, 7);
+            assert_eq!(state.scheduler_running, survives, "{recorded:?}");
+            assert_eq!(state.scheduler_pid.is_some(), survives, "{recorded:?}");
+            assert!(state.last_gist_url.is_some());
+        }
+    }
+
+    #[test]
+    fn normalize_capture_keeps_tabs_and_drops_trailing_blanks() {
+        assert_eq!(normalize_capture("a\tb  \n\nc "), "a\tb\n\nc\n");
+    }
 
     #[test]
     fn normalize_capture_strips_ansi_and_crlf() {
         let normalized = normalize_capture("\u{1b}[31mred\u{1b}[0m\r\nnext\r");
-        assert_eq!(normalized, "red\nnext");
+        assert_eq!(normalized, "red\nnext\n");
     }
 
     #[test]

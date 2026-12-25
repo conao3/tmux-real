@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 
-use anyhow::{ensure, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use regex::Regex;
 
 use crate::tmux::TmuxClient;
@@ -63,8 +63,9 @@ impl RuntimeConfig {
         let redact_patterns =
             compile_patterns(&tmux.option_or_default(OPTION_REDACT_PATTERNS, "")?)?;
         let exclude_sessions = parse_csv_set(&tmux.option_or_default(OPTION_EXCLUDE_SESSIONS, "")?);
-        let exclude_windows = parse_csv_set(&tmux.option_or_default(OPTION_EXCLUDE_WINDOWS, "")?);
-        let exclude_panes = parse_csv_set(&tmux.option_or_default(OPTION_EXCLUDE_PANES, "")?);
+        let exclude_windows =
+            parse_window_indexes(&tmux.option_or_default(OPTION_EXCLUDE_WINDOWS, "")?)?;
+        let exclude_panes = parse_pane_ids(&tmux.option_or_default(OPTION_EXCLUDE_PANES, "")?)?;
 
         Ok(Self {
             interval_minutes,
@@ -117,9 +118,55 @@ fn parse_csv_set(raw: &str) -> HashSet<String> {
         .collect()
 }
 
+// A malformed entry can never match, which would silently upload what it was meant to exclude.
+fn parse_window_indexes(raw: &str) -> Result<HashSet<String>> {
+    parse_csv_set(raw)
+        .into_iter()
+        .map(|entry| match parse_number(&entry) {
+            Some(index) => Ok(index.to_string()),
+            None => bail!("{OPTION_EXCLUDE_WINDOWS} must list window indexes such as 0: {entry}"),
+        })
+        .collect()
+}
+
+fn parse_pane_ids(raw: &str) -> Result<HashSet<String>> {
+    parse_csv_set(raw)
+        .into_iter()
+        .map(
+            |entry| match entry.strip_prefix('%').and_then(parse_number) {
+                Some(id) => Ok(format!("%{id}")),
+                None => bail!("{OPTION_EXCLUDE_PANES} must list pane IDs such as %2: {entry}"),
+            },
+        )
+        .collect()
+}
+
+fn parse_number(raw: &str) -> Option<u32> {
+    raw.bytes()
+        .all(|byte| byte.is_ascii_digit())
+        .then(|| raw.parse().ok())
+        .flatten()
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{compile_patterns, parse_csv_set, validate_timing};
+    use super::{
+        compile_patterns, parse_csv_set, parse_pane_ids, parse_window_indexes, validate_timing,
+    };
+
+    #[test]
+    fn exclusions_accept_only_matchable_entries() {
+        let windows = parse_window_indexes("0, 02,").unwrap();
+        assert_eq!(windows, ["0", "2"].map(String::from).into());
+        let panes = parse_pane_ids("%1, %08").unwrap();
+        assert_eq!(panes, ["%1", "%8"].map(String::from).into());
+        for raw in ["secrets", "%1", "@1", "+1", "-1", "0 1"] {
+            assert!(parse_window_indexes(raw).is_err(), "{raw}");
+        }
+        for raw in ["1", "%", "%x", "%+1", "%1 %2"] {
+            assert!(parse_pane_ids(raw).is_err(), "{raw}");
+        }
+    }
 
     #[test]
     fn rejects_timing_overflows() {

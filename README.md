@@ -36,6 +36,8 @@ The integration tests use isolated tmux sockets and a local fake GitHub CLI. The
 
 ## Install
 
+`tmux-real` needs tmux 3.4 or newer to show its warnings, an authenticated [GitHub CLI](https://cli.github.com/), and Rust 1.88 or newer when installed with Cargo.
+
 Install from crates.io:
 
 ```sh
@@ -73,7 +75,7 @@ Initialize defaults for the current tmux server:
 tmux-real init
 ```
 
-Validate the current server’s options and check that the configured GitHub CLI executable exists:
+Validate the current server's options and check that the configured GitHub CLI executable exists:
 
 ```sh
 tmux-real check
@@ -117,7 +119,9 @@ Inspect state:
 tmux-real status
 ```
 
-Session-specific commands must run inside a tmux pane. The scheduler follows the same session through renames, but stops if the session or tmux server is replaced. Skip or stop before posting begins to prevent the current upload; stopping after posting begins only prevents future challenges.
+`tmux-real --help` describes every command, and `tmux-real --version` prints the installed version.
+
+Session-specific commands must run inside a tmux pane. The scheduler follows the same session through renames, but stops if the session or tmux server is replaced. It keeps running when the pane that started it closes. Skip or stop before posting begins to prevent the current upload; stopping after posting begins only prevents future challenges.
 
 ## Configuration
 
@@ -140,9 +144,13 @@ set -g @tmux-real-grace-seconds 90
 set -g @tmux-real-redact-patterns 'ghp_[A-Za-z0-9]+||AIza[0-9A-Za-z_-]+'
 ```
 
-List exclusions are comma-separated: session names, window indexes such as `0`, and pane IDs such as `%2`, respectively. Redaction is configured with Rust regular expressions separated by `||` and applies to pane text and uploaded metadata (session, host, window and pane names). The tmux socket path is not uploaded, and no gist is created if every pane is excluded. The scheduler reads the current exclusions and redaction rules again when the countdown expires.
+List exclusions are comma-separated: session names, window indexes such as `0`, and pane IDs such as `%2`, respectively. Window or pane entries in any other form are rejected. Redaction is configured with Rust regular expressions separated by `||` and applies to pane text and uploaded metadata (session, host, window and pane names). Whitespace in a pattern is significant, so write `||` without surrounding spaces. Rows that tmux wraps at the pane edge are joined before redaction; line breaks drawn by an application remain. The tmux socket path is not uploaded, and no gist is created if every pane is excluded. The scheduler reads the current exclusions and redaction rules again when the countdown expires. An invalid value at the start of a challenge stops the scheduler, which reports the reason in the session.
 
 Timing values must be nonnegative integers. Interval plus jitter and the grace period are each limited to 36,600 days to prevent overflow. A jittered interval shorter than one second is rounded up to one second.
+
+## State
+
+State and logs for each tmux server are stored in `$XDG_STATE_HOME/tmux-real`, or `~/.local/state/tmux-real` when `XDG_STATE_HOME` is unset or not absolute. Logs record events and errors, not pane contents.
 
 ## Origins
 
@@ -150,11 +158,11 @@ Timing values must be nonnegative integers. Interval plus jitter and the grace p
 
 > 「通知が来たら2分以内に今開いてるファイル内容を送信しないといけない VimReal たぶん流行る。(流行らない)」
 >
-> — [mattn](https://x.com/mattn_jp/status/2050010226158600678)
+> [mattn](https://x.com/mattn_jp/status/2050010226158600678)
 
 > 「git real作ったんですけどこれ本当に流行るんですか。。。？」
 >
-> — [watany](https://x.com/_watany/status/2050064694770339920), [gitreal](https://github.com/watany-dev/gitreal)
+> [watany](https://x.com/_watany/status/2050064694770339920), [gitreal](https://github.com/watany-dev/gitreal)
 
 ## Release
 

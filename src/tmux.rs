@@ -6,7 +6,7 @@ use anyhow::{bail, ensure, Context, Result};
 #[derive(Debug, Clone)]
 pub struct TmuxClient {
     socket_path: String,
-    server_pid: Option<u32>,
+    server_pid: u32,
 }
 
 pub struct Session {
@@ -35,28 +35,29 @@ impl TmuxClient {
             return Self::for_current_client();
         }
         let output = Command::new("tmux")
-            .args(["display-message", "-p", "#{socket_path}"])
+            .args(["display-message", "-p", "#{pid} #{socket_path}"])
             .output()
             .context("failed to execute tmux")?;
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
-            bail!("failed to resolve tmux socket path: {}", stderr.trim());
+            bail!("failed to resolve tmux server: {}", stderr.trim());
         }
-        let socket_path = output_text(&output);
+        let record = output_text(&output);
+        let (pid, socket_path) = record
+            .split_once(' ')
+            .context("missing tmux server fields")?;
         ensure!(
             !socket_path.is_empty(),
             "tmux returned an empty socket path"
         );
-        Ok(Self {
-            socket_path,
-            server_pid: None,
-        })
+        let pid = pid.parse().context("invalid tmux server PID")?;
+        Ok(Self::from_socket_path(socket_path.to_owned(), pid))
     }
 
     pub fn from_socket_path(socket_path: String, server_pid: u32) -> Self {
         Self {
             socket_path,
-            server_pid: Some(server_pid),
+            server_pid,
         }
     }
 
@@ -64,20 +65,23 @@ impl TmuxClient {
         &self.socket_path
     }
 
-    pub fn server_pid(&self) -> Result<u32> {
+    pub fn server_pid(&self) -> u32 {
         self.server_pid
-            .context("no tmux server PID in this context")
     }
 
     pub fn verify_server(&self) -> Result<()> {
-        if let Some(expected) = self.server_pid {
-            let actual = self.run_text(["display-message", "-p", "#{pid}"])?;
-            ensure!(
-                actual.parse::<u32>() == Ok(expected),
-                "tmux server changed; run the command from the current tmux session"
-            );
-        }
+        let actual = self.run_text(["display-message", "-p", "#{pid}"])?;
+        ensure!(
+            actual.parse::<u32>() == Ok(self.server_pid),
+            "tmux server changed; run the command from the current tmux session"
+        );
         Ok(())
+    }
+
+    pub fn host(&self) -> Result<String> {
+        let host = self.run_text(["display-message", "-p", "#{host}"])?;
+        ensure!(!host.trim().is_empty(), "tmux returned an empty host name");
+        Ok(host)
     }
 
     pub fn current_session(&self) -> Result<Session> {
@@ -201,7 +205,8 @@ impl TmuxClient {
 
     pub fn capture_pane(&self, session_id: &str, window_id: &str, pane_id: &str) -> Result<String> {
         let target = pane_target(session_id, window_id, pane_id)?;
-        self.run_text(["capture-pane", "-p", "-t", &target])
+        // Join wrapped rows so that redaction patterns see text split at the pane edge.
+        self.run_text(["capture-pane", "-p", "-J", "-t", &target])
     }
 
     fn target_field(&self, target: &str, id: &str, format: &str) -> Result<String> {

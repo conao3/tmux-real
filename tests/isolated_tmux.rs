@@ -3,7 +3,7 @@
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Output};
+use std::process::{Child, Command, Output, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -94,6 +94,10 @@ case "$1:$2" in
             printf 'fake create failed\n' >&2
             exit 1
         fi
+        if [ -e "$FIXTURE/break-state" ]; then
+            mv "$XDG_STATE_HOME" "$FIXTURE/moved-state"
+            : > "$XDG_STATE_HOME"
+        fi
         printf 'https://example.invalid/synthetic-gist\n'
         ;;
     *) exit 99 ;;
@@ -171,6 +175,17 @@ esac
 
     fn read(&self, name: &str) -> String {
         fs::read_to_string(self.root.path().join(name)).unwrap()
+    }
+
+    fn state_file(&self) -> PathBuf {
+        fs::read_dir(self.state_home().join("tmux-real"))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| {
+                path.extension()
+                    .is_some_and(|extension| extension == "json")
+            })
+            .unwrap()
     }
 
     fn wait_for_status(&self, expected: &str) {
@@ -364,15 +379,241 @@ fn tpm_entry_point_sets_defaults_and_preserves_overrides() {
 fn countdown_reloads_exclusions_before_any_upload() {
     let tmux = Fixture::new();
     tmux.set_option("@tmux-real-grace-seconds", "2");
-    let mut once = ManagedChild(
-        tmux.cli(&["once"])
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .unwrap(),
-    );
+    let mut once = ManagedChild(tmux.cli(&["once"]).stderr(Stdio::null()).spawn().unwrap());
     tmux.wait_for_status("active_challenge: yes");
     tmux.set_option("@tmux-real-exclude-panes", &tmux.pane_id);
     assert!(!once.0.wait().unwrap().success());
     assert_eq!(tmux.read("calls"), "auth\n");
     assert!(tmux.run(&["status"]).contains("active_challenge: no"));
+}
+
+#[test]
+fn redaction_covers_text_wrapped_at_the_pane_edge() {
+    let tmux = Fixture::new();
+    let width: usize = tmux
+        .tmux(&["display-message", "-p", "#{pane_width}"])
+        .trim()
+        .parse()
+        .unwrap();
+    let padding = "x".repeat(width - 4);
+    let pane = tmux.tmux(&[
+        "new-window",
+        "-d",
+        "-P",
+        "-F",
+        "#{pane_id}",
+        "-t",
+        &format!("{}:", tmux.session_id),
+        &format!("printf '%s\\n' '{padding}wrapsecret77 end'; exec sleep 60"),
+    ]);
+    wait_for(|| {
+        tmux.tmux(&["capture-pane", "-p", "-t", pane.trim()])
+            .contains("\nsecret77 end")
+    });
+    tmux.set_option("@tmux-real-redact-patterns", "wrapsecret[0-9]+");
+
+    tmux.run(&["post-now"]);
+    let capture = tmux.read("capture");
+    assert!(
+        capture.contains(&format!("{padding}[REDACTED] end\n")),
+        "{capture}"
+    );
+    assert!(!capture.contains("secret77"));
+}
+
+#[test]
+fn malformed_exclusions_are_rejected_before_any_upload() {
+    let tmux = Fixture::new();
+    tmux.set_option("@tmux-real-exclude-windows", "secrets");
+    tmux.fails(&["check"], "@tmux-real-exclude-windows");
+    tmux.fails(&["post-now"], "@tmux-real-exclude-windows");
+    tmux.set_option("@tmux-real-exclude-windows", "");
+    tmux.set_option("@tmux-real-exclude-panes", "2");
+    tmux.fails(&["check"], "@tmux-real-exclude-panes");
+    assert!(!tmux.root.path().join("calls").exists());
+}
+
+#[test]
+fn scheduler_survives_an_interrupt_in_the_calling_pane() {
+    let tmux = Fixture::new();
+    tmux.set_option("@tmux-real-interval-minutes", "0");
+    tmux.set_option("@tmux-real-jitter-minutes", "0");
+    tmux.set_option("@tmux-real-grace-seconds", "2");
+    let variable = |name: &str, path: &Path| format!("{name}={}", path.display());
+    let started = tmux.root.path().join("started");
+    let pane_is_open = |pane: &str| {
+        tmux.tmux(&["list-panes", "-a", "-F", "#{pane_id}"])
+            .lines()
+            .any(|line| line == pane)
+    };
+    let pane = tmux.tmux(&[
+        "new-window",
+        "-d",
+        "-P",
+        "-F",
+        "#{pane_id}",
+        "-t",
+        &format!("{}:", tmux.session_id),
+        "-e",
+        &variable("XDG_STATE_HOME", &tmux.state_home()),
+        "-e",
+        &variable("FIXTURE", tmux.root.path()),
+        "-e",
+        &variable("STARTED", &started),
+        &format!(
+            "'{}' start && : > \"$STARTED\"; exec sleep 60",
+            env!("CARGO_BIN_EXE_tmux-real")
+        ),
+    ]);
+    wait_for(|| started.exists());
+    tmux.tmux(&["send-keys", "-t", pane.trim(), "C-c"]);
+    wait_for(|| !pane_is_open(pane.trim()));
+    // Only a live scheduler keeps posting.
+    let posts = || tmux.read("calls").matches("create").count();
+    let before = posts();
+    wait_for(|| posts() > before);
+    tmux.run(&["stop"]);
+    tmux.wait_for_status("target_session: none");
+}
+
+#[test]
+fn state_from_another_tmux_server_does_not_block_a_start() {
+    let tmux = Fixture::new();
+    tmux.run(&["status"]);
+    let path = tmux.state_file();
+    let mut state: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+    // This live test process stands in for a program that reused the scheduler PID.
+    state["scheduler_running"] = true.into();
+    state["scheduler_pid"] = std::process::id().into();
+    state["target_session_id"] = tmux.session_id.clone().into();
+    state["server_pid"] = 1.into();
+    fs::write(&path, state.to_string()).unwrap();
+
+    assert!(tmux.run(&["status"]).contains("scheduler: stopped"));
+    fs::write(&path, state.to_string()).unwrap();
+    tmux.run(&["start"]);
+    let started: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(started["server_pid"].to_string(), tmux.server_pid);
+    assert_ne!(started["scheduler_pid"], std::process::id());
+    tmux.run(&["stop"]);
+    tmux.wait_for_status("target_session: none");
+}
+
+#[test]
+fn status_and_stop_work_outside_tmux_without_a_utf8_locale() {
+    let tmux = Fixture::new();
+    let default_socket = Path::new(&tmux.socket_path).with_file_name("default");
+    std::os::unix::fs::symlink(&tmux.socket_path, default_socket).unwrap();
+    let outside = |arg: &str| {
+        success(
+            tmux.cli(&[arg])
+                .env_remove("TMUX")
+                .env_remove("TMUX_PANE")
+                .env("LC_ALL", "C")
+                .output()
+                .unwrap(),
+        )
+    };
+    tmux.run(&["start"]);
+    assert!(outside("status").contains("scheduler: running"));
+    outside("stop");
+    tmux.wait_for_status("target_session: none");
+}
+
+#[test]
+fn state_failure_after_an_upload_reports_the_url() {
+    let tmux = Fixture::new();
+    fs::write(tmux.root.path().join("break-state"), "").unwrap();
+    tmux.fails(&["post-now"], "https://example.invalid/synthetic-gist");
+}
+
+#[test]
+fn host_name_falls_back_to_tmux() {
+    let tmux = Fixture::new();
+    let bin = tmux.root.path().join("bin");
+    fs::create_dir(&bin).unwrap();
+    let hostname = bin.join("hostname");
+    fs::write(&hostname, "#!/bin/sh\nexit 1\n").unwrap();
+    fs::set_permissions(&hostname, fs::Permissions::from_mode(0o700)).unwrap();
+    let path = std::env::join_paths(
+        std::iter::once(bin).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+    )
+    .unwrap();
+    success(
+        tmux.cli(&["post-now"])
+            .env_remove("HOSTNAME")
+            .env("PATH", path)
+            .output()
+            .unwrap(),
+    );
+    let host = tmux.tmux(&["display-message", "-p", "#{host}"]);
+    assert!(tmux.read("capture").contains(&format!("host: {host}")));
+}
+
+#[test]
+fn state_is_private_to_the_user() {
+    let tmux = Fixture::new();
+    tmux.run(&["status"]);
+    let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+    let state = tmux.state_file();
+    assert_eq!(mode(state.parent().unwrap()), 0o700);
+    assert_eq!(mode(&state), 0o600);
+    assert_eq!(mode(&state.with_extension("lock")), 0o600);
+}
+
+#[test]
+fn scheduler_failure_is_reported_and_clears_state() {
+    let tmux = Fixture::new();
+    tmux.set_option("@tmux-real-interval-minutes", "0");
+    tmux.set_option("@tmux-real-jitter-minutes", "0");
+    let client_output = tmux.root.path().join("client-output");
+    let _client = ManagedChild(
+        tmux.base_tmux()
+            .args(["-C", "attach-session", "-t", &tmux.session_id])
+            .stdin(Stdio::piped())
+            .stdout(fs::File::create(&client_output).unwrap())
+            .spawn()
+            .unwrap(),
+    );
+    wait_for(|| !tmux.tmux(&["list-clients"]).is_empty());
+    tmux.run(&["start"]);
+    tmux.set_option("@tmux-real-exclude-windows", "secrets");
+    tmux.wait_for_status("target_session: none");
+    let log = fs::read_to_string(tmux.state_file().with_extension("log")).unwrap();
+    assert!(log.contains("scheduler_failed"), "{log}");
+    wait_for(|| {
+        fs::read_to_string(&client_output)
+            .is_ok_and(|text| text.contains("scheduler stopped: @tmux-real-exclude-windows"))
+    });
+    assert!(!tmux.read("calls").contains("create"));
+}
+
+#[test]
+fn command_line_reports_its_version_and_describes_every_command() {
+    let run = |arg| {
+        success(
+            Command::new(env!("CARGO_BIN_EXE_tmux-real"))
+                .arg(arg)
+                .output()
+                .unwrap(),
+        )
+    };
+    assert_eq!(
+        run("--version"),
+        format!("tmux-real {}\n", env!("CARGO_PKG_VERSION"))
+    );
+    let help = run("--help");
+    for command in [
+        "init", "check", "status", "once", "start", "skip", "stop", "post-now",
+    ] {
+        assert!(
+            help.lines().any(|line| {
+                let mut words = line.split_whitespace();
+                words.next() == Some(command) && words.next().is_some()
+            }),
+            "{command}: {help}"
+        );
+    }
 }

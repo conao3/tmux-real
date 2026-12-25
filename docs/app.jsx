@@ -47,7 +47,7 @@ function fmtRFC3339(date) {
 const COPY = {
   en: {
     meta: {
-      title: "tmux-real — be real, in your tmux",
+      title: "tmux-real: be real, in your tmux",
       description: "tmux-real is a Rust-powered tmux prank plugin that posts the visible viewport of your panes to a secret gist if you miss the countdown.",
     },
     nav: {
@@ -78,7 +78,7 @@ const COPY = {
     },
     demo: {
       tmuxDetected: "✓ tmux client detected (session=dev)",
-      ghAuth: "✓ gh auth status — logged in as @conao3",
+      ghAuth: "✓ gh auth status - logged in as @conao3",
       schedulerStarted: "✓ scheduler started (pid 28471)",
       nextChallengeAt: (value) => `next_challenge_at = ${value}`,
       waiting: "[ scheduler waiting … coffee. ]",
@@ -94,7 +94,7 @@ const COPY = {
       skipMessage: "[tmux-real] skipped current challenge for target=dev",
       skipFollowup: "scheduler continues. you live to type another day.",
       stopMessage: "[tmux-real] scheduler stopped for target=dev",
-      hudLabel: "⏱ tmux-real challenge — secret gist on timeout",
+      hudLabel: "⏱ tmux-real challenge - secret gist on timeout",
       postingLabel: "● posting secret gist…",
       promptUser: "conao@dev",
     },
@@ -114,7 +114,7 @@ const COPY = {
           n: "02",
           title: "challenge fires",
           sub: "120s grace / countdown reminders at 60/30/10/5..1",
-          body: "display-message broadcasts to every pane in the target session. status line is left untouched. you get one hundred and twenty seconds to react.",
+          body: "display-message warns the client attached to the target session. status line is left untouched. you get one hundred and twenty seconds to react.",
           glyph: "◉",
         },
         {
@@ -139,6 +139,7 @@ const COPY = {
       kicker: "// commands",
       items: [
         ["init", "seed default options. no scheduler."],
+        ["check", "validate options and find gh. nothing is posted."],
         ["status", "what's running, what's next, last gist url."],
         ["start", "lock target session, start scheduler."],
         ["once", "fire one challenge right now. no scheduler."],
@@ -150,13 +151,13 @@ const COPY = {
     install: {
       kicker: "// install",
       title: ["Three lines.", "One binary.", "Then start the timer."],
-      lede: "tmux-real ships as a TPM-loadable plugin. The plugin is just an entrypoint — the real logic is the Rust binary you install once.",
+      lede: "tmux-real ships as a TPM-loadable plugin. The plugin is just an entrypoint; the real logic is the Rust binary you install once.",
       steps: [
         {
           number: "1.",
           title: "Install the binary",
           blocks: [
-            { id: "cargo", prompt: "$", code: INSTALL_CMD, note: "rustc 1.74+, gh in PATH" },
+            { id: "cargo", prompt: "$", code: INSTALL_CMD, note: "rustc 1.88+, tmux 3.4+, gh in PATH" },
           ],
         },
         {
@@ -184,7 +185,7 @@ const COPY = {
       },
     },
     footer: {
-      note: "— a parody. you are the experiment.",
+      note: "a parody. you are the experiment.",
     },
     tweaks: {
       accentSection: "Accent",
@@ -215,7 +216,7 @@ const COPY = {
   },
   ja: {
     meta: {
-      title: "tmux-real — tmux でも、ちゃんと見せろ。",
+      title: "tmux-real: tmux でも、ちゃんと見せろ。",
       description: "tmux-real は、制限時間内に反応できないと、各 pane の見えている範囲を secret gist に投稿する Rust 製の tmux パロディプラグインです。",
     },
     nav: {
@@ -246,7 +247,7 @@ const COPY = {
     },
     demo: {
       tmuxDetected: "✓ tmux client を検出 (session=dev)",
-      ghAuth: "✓ gh auth status — @conao3 でログイン済み",
+      ghAuth: "✓ gh auth status - @conao3 でログイン済み",
       schedulerStarted: "✓ scheduler を起動 (pid 28471)",
       nextChallengeAt: (value) => `next_challenge_at = ${value}`,
       waiting: "[ scheduler waiting … coffee. ]",
@@ -262,7 +263,7 @@ const COPY = {
       skipMessage: "[tmux-real] current challenge を skip しました (target=dev)",
       skipFollowup: "scheduler はそのまま継続します。",
       stopMessage: "[tmux-real] target=dev の scheduler を停止しました",
-      hudLabel: "⏱ tmux-real challenge — timeout で secret gist 投稿",
+      hudLabel: "⏱ tmux-real challenge - timeout で secret gist 投稿",
       postingLabel: "● secret gist を投稿中…",
       promptUser: "conao@dev",
     },
@@ -282,7 +283,7 @@ const COPY = {
           n: "02",
           title: "challenge 発火",
           sub: "猶予 120s / 60/30/10/5..1 で通知",
-          body: "target session 内の各 pane に display-message を出します。status line は触りません。猶予は 120 秒。それを過ぎると次のフェーズに進みます。",
+          body: "target session に接続中の client に display-message を出します。status line は触りません。猶予は 120 秒。それを過ぎると次のフェーズに進みます。",
           glyph: "◉",
         },
         {
@@ -307,6 +308,7 @@ const COPY = {
       kicker: "// コマンド",
       items: [
         ["init", "既定のオプションを書き込みます。scheduler は起動しません。"],
+        ["check", "設定と `gh` の有無を検証します。投稿はしません。"],
         ["status", "今の状態、次回発火、最後の gist URL を確認します。"],
         ["start", "target session を固定して scheduler を起動します。"],
         ["once", "その場で 1 回だけ challenge を発火します。"],
@@ -324,7 +326,7 @@ const COPY = {
           number: "1.",
           title: "binary をインストールする",
           blocks: [
-            { id: "cargo", prompt: "$", code: INSTALL_CMD, note: "rustc 1.74 以降と、PATH の通った `gh` が必要です" },
+            { id: "cargo", prompt: "$", code: INSTALL_CMD, note: "rustc 1.88 以降、tmux 3.4 以降、PATH の通った `gh` が必要です" },
           ],
         },
         {
@@ -546,7 +548,7 @@ function HeroTerminal({ accent, scanlines, demoSpeed, copy }) {
         <span className="dot" style={{ background: "#ff5f57" }}></span>
         <span className="dot" style={{ background: "#febc2e" }}></span>
         <span className="dot" style={{ background: "#28c840" }}></span>
-        <span className="term-title">tmux — dev:1 — 122×34</span>
+        <span className="term-title">tmux - dev:1 - 122×34</span>
         <span className="term-meta" style={{ color: a.hex }}>● rec</span>
       </div>
 
@@ -738,7 +740,7 @@ function Install({ accent, copy }) {
           <ConfigRow k="@tmux-real-interval-minutes" v="60" a={a} />
           <ConfigRow k="@tmux-real-jitter-minutes" v="15" a={a} />
           <ConfigRow k="@tmux-real-grace-seconds" v="120" a={a} />
-          <ConfigRow k="@tmux-real-redact-patterns" v="ghp_[A-Za-z0-9]+ || AIza[0-9A-Za-z_-]+" a={a} />
+          <ConfigRow k="@tmux-real-redact-patterns" v="ghp_[A-Za-z0-9]+||AIza[0-9A-Za-z_-]+" a={a} />
           <ConfigRow k="@tmux-real-exclude-sessions" v={copy.install.configValues.sessions} a={a} />
           <ConfigRow k="@tmux-real-exclude-panes" v="%1, %8" a={a} />
         </div>
