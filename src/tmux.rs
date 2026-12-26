@@ -118,15 +118,38 @@ impl TmuxClient {
         Ok((!value.is_empty()).then_some(value))
     }
 
-    pub fn option_or_default(&self, name: &str, default: &str) -> Result<String> {
-        Ok(self
-            .show_global_option(name)?
-            .unwrap_or_else(|| default.to_owned()))
+    /// Reads (name, default) options in one tmux process, using the default for empty values.
+    pub fn global_options_or_default<const N: usize>(
+        &self,
+        options: [(&str, &str); N],
+    ) -> Result<[String; N]> {
+        // Values may contain newlines, so an unpredictable line marks the end of each one.
+        let end = format!("tmux-real-{:032x}", rand::random::<u128>());
+        let mut args = Vec::new();
+        for (name, _) in options {
+            args.extend(["show-options", "-gqv", name, ";"]);
+            args.extend(["display-message", "-p", &end, ";"]);
+        }
+        args.pop();
+        let output = self.run_output(&args)?;
+        let text = String::from_utf8_lossy(&output.stdout);
+        let end = end + "\n";
+        let mut values = text.split(&end);
+        let mut result = options.map(|(_, default)| default.to_owned());
+        for slot in &mut result {
+            let value = values.next().context("missing tmux option value")?;
+            let value = value.strip_suffix('\n').unwrap_or(value);
+            if !value.is_empty() {
+                *slot = value.to_owned();
+            }
+        }
+        ensure!(values.eq([""]), "unexpected tmux option output");
+        Ok(result)
     }
 
     pub fn set_global_option_if_empty(&self, name: &str, value: &str) -> Result<()> {
         if self.show_global_option(name)?.is_none() {
-            self.run_output(["set-option", "-gq", name, value])?;
+            self.run_output(&["set-option", "-gq", name, value])?;
         }
         Ok(())
     }
@@ -138,7 +161,7 @@ impl TmuxClient {
         let target = format!("{session_id}:");
         // Keep dynamic text literal and separate its ending from command separators.
         let message = format!("{message} ");
-        let _ = self.run_output(["display-message", "-l", "-t", &target, "--", &message]);
+        let _ = self.run_output(&["display-message", "-l", "-t", &target, "--", &message]);
     }
 
     pub fn list_windows(&self, session_id: &str) -> Result<Vec<Window>> {
@@ -217,10 +240,10 @@ impl TmuxClient {
     }
 
     fn run_text<const N: usize>(&self, args: [&str; N]) -> Result<String> {
-        Ok(output_text(&self.run_output(args)?))
+        Ok(output_text(&self.run_output(&args)?))
     }
 
-    fn run_output<const N: usize>(&self, args: [&str; N]) -> Result<Output> {
+    fn run_output(&self, args: &[&str]) -> Result<Output> {
         let output = Command::new("tmux")
             .arg("-S")
             .arg(&self.socket_path)

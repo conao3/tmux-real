@@ -17,6 +17,7 @@ use sha2::{Digest, Sha256};
 pub struct StatePaths {
     pub state_path: PathBuf,
     pub lock_path: PathBuf,
+    pub owner_path: PathBuf,
     pub log_path: PathBuf,
 }
 
@@ -28,6 +29,9 @@ pub struct StateFile {
     pub target_session: Option<String>,
     pub target_session_id: Option<String>,
     pub challenge_pid: Option<u32>,
+    /// Whether the owning process holds the lock from `lock_owner`; older versions did not.
+    #[serde(default)]
+    pub owner_lock: bool,
     pub active_challenge: bool,
     pub posting: bool,
     pub stop_requested: bool,
@@ -61,6 +65,7 @@ impl StatePaths {
         Ok(Self {
             state_path: dir.join(format!("{socket_hash}.json")),
             lock_path: dir.join(format!("{socket_hash}.lock")),
+            owner_path: dir.join(format!("{socket_hash}.owner")),
             log_path: dir.join(format!("{socket_hash}.log")),
         })
     }
@@ -117,6 +122,29 @@ impl LockedState {
         })?;
         Ok(())
     }
+}
+
+/// Creates the lock that the owner of the state holds until it exits.
+///
+/// Every owner locks a new file, so a former owner that is still exiting cannot block it.
+/// Call this only with the state lock held.
+pub fn lock_owner(paths: &StatePaths) -> Result<File> {
+    let dir = paths
+        .owner_path
+        .parent()
+        .context("owner path has no parent")?;
+    let file = tempfile::NamedTempFile::new_in(dir).context("failed to create owner lock file")?;
+    file.as_file()
+        .try_lock_exclusive()
+        .context("failed to lock owner file")?;
+    file.persist(&paths.owner_path)
+        .with_context(|| format!("failed to write owner file {}", paths.owner_path.display()))
+}
+
+/// Reports whether the owner has exited. A missing or unreadable lock proves nothing.
+/// Call this only with the state lock held.
+pub fn owner_has_exited(paths: &StatePaths) -> bool {
+    File::open(&paths.owner_path).is_ok_and(|file| FileExt::try_lock_shared(&file).is_ok())
 }
 
 pub fn log_event(paths: &StatePaths, message: &str) -> Result<()> {
@@ -180,18 +208,22 @@ mod tests {
         fields.remove("target_session_id");
         fields.remove("challenge_pid");
         fields.remove("server_pid");
+        fields.remove("owner_lock");
         let loaded: StateFile = serde_json::from_value(stored).unwrap();
         assert!(loaded.target_session_id.is_none());
         assert!(loaded.challenge_pid.is_none());
         assert!(loaded.server_pid.is_none());
+        assert!(!loaded.owner_lock);
     }
 
     #[test]
     fn socket_hash_is_stable() {
-        let hash1 = socket_hash("/tmp/tmux-1000/default");
-        let hash2 = socket_hash("/tmp/tmux-1000/default");
-        let hash3 = socket_hash("/tmp/tmux-1000/other");
-        assert_eq!(hash1, hash2);
-        assert_ne!(hash1, hash3);
+        let hash = socket_hash("/tmp/tmux-1000/default");
+        // State files are found by this name, so its format must not change.
+        assert_eq!(
+            hash,
+            "7cbd633a2afc14eaaf1ef549f223186ad676349fcf8cc1043ce75a7f12832c7d"
+        );
+        assert_ne!(hash, socket_hash("/tmp/tmux-1000/other"));
     }
 }

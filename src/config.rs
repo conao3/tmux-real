@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 
 use anyhow::{bail, ensure, Context, Result};
-use regex::Regex;
+use regex::{Regex, RegexBuilder};
 
 use crate::tmux::TmuxClient;
 
@@ -46,26 +46,25 @@ pub fn ensure_defaults(tmux: &TmuxClient) -> Result<()> {
 
 impl RuntimeConfig {
     pub fn load(tmux: &TmuxClient) -> Result<Self> {
-        let interval_minutes = parse_u64(
-            tmux.option_or_default(OPTION_INTERVAL_MINUTES, DEFAULT_INTERVAL_MINUTES)?,
-            OPTION_INTERVAL_MINUTES,
-        )?;
-        let jitter_minutes = parse_u64(
-            tmux.option_or_default(OPTION_JITTER_MINUTES, DEFAULT_JITTER_MINUTES)?,
-            OPTION_JITTER_MINUTES,
-        )?;
-        let grace_seconds = parse_u64(
-            tmux.option_or_default(OPTION_GRACE_SECONDS, DEFAULT_GRACE_SECONDS)?,
-            OPTION_GRACE_SECONDS,
-        )?;
+        let [interval, jitter, grace, gh_path, redact, sessions, windows, panes] = tmux
+            .global_options_or_default([
+                (OPTION_INTERVAL_MINUTES, DEFAULT_INTERVAL_MINUTES),
+                (OPTION_JITTER_MINUTES, DEFAULT_JITTER_MINUTES),
+                (OPTION_GRACE_SECONDS, DEFAULT_GRACE_SECONDS),
+                (OPTION_GH_PATH, DEFAULT_GH_PATH),
+                (OPTION_REDACT_PATTERNS, ""),
+                (OPTION_EXCLUDE_SESSIONS, ""),
+                (OPTION_EXCLUDE_WINDOWS, ""),
+                (OPTION_EXCLUDE_PANES, ""),
+            ])?;
+        let interval_minutes = parse_u64(interval, OPTION_INTERVAL_MINUTES)?;
+        let jitter_minutes = parse_u64(jitter, OPTION_JITTER_MINUTES)?;
+        let grace_seconds = parse_u64(grace, OPTION_GRACE_SECONDS)?;
         validate_timing(interval_minutes, jitter_minutes, grace_seconds)?;
-        let gh_path = tmux.option_or_default(OPTION_GH_PATH, DEFAULT_GH_PATH)?;
-        let redact_patterns =
-            compile_patterns(&tmux.option_or_default(OPTION_REDACT_PATTERNS, "")?)?;
-        let exclude_sessions = parse_csv_set(&tmux.option_or_default(OPTION_EXCLUDE_SESSIONS, "")?);
-        let exclude_windows =
-            parse_window_indexes(&tmux.option_or_default(OPTION_EXCLUDE_WINDOWS, "")?)?;
-        let exclude_panes = parse_pane_ids(&tmux.option_or_default(OPTION_EXCLUDE_PANES, "")?)?;
+        let redact_patterns = compile_patterns(&redact)?;
+        let exclude_sessions = parse_csv_set(&sessions);
+        let exclude_windows = parse_window_indexes(&windows)?;
+        let exclude_panes = parse_pane_ids(&panes)?;
 
         Ok(Self {
             interval_minutes,
@@ -105,7 +104,11 @@ fn compile_patterns(raw: &str) -> Result<Vec<Regex>> {
     raw.split("||")
         .filter(|part| !part.trim().is_empty())
         .map(|pattern| {
-            Regex::new(pattern).with_context(|| format!("invalid redact regex: {pattern}"))
+            // Without multi-line mode, ^ and $ would silently miss every row inside a capture.
+            RegexBuilder::new(pattern)
+                .multi_line(true)
+                .build()
+                .with_context(|| format!("invalid redact regex: {pattern}"))
         })
         .collect()
 }

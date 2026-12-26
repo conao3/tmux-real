@@ -85,7 +85,9 @@ set -eu
 case "$1:$2" in
     auth:status) printf 'auth\n' >> "$FIXTURE/calls" ;;
     gist:create)
-        [ "$#" -eq 6 ] && [ "$3" = -d ] && [ "$5" = -- ]
+        [ "$#" -eq 6 ]
+        [ "$3" = -d ]
+        [ "$5" = -- ]
         printf 'create\n' >> "$FIXTURE/calls"
         cp "$6" "$FIXTURE/capture"
         printf '%s\n' "$6" > "$FIXTURE/capture-path"
@@ -422,6 +424,61 @@ fn redaction_covers_text_wrapped_at_the_pane_edge() {
 }
 
 #[test]
+fn redaction_anchors_match_each_row() {
+    let tmux = Fixture::new();
+    let pane = tmux.tmux(&[
+        "new-window",
+        "-d",
+        "-P",
+        "-F",
+        "#{pane_id}",
+        "-t",
+        &format!("{}:", tmux.session_id),
+        "printf 'first row\\nPASSWORD=hunter2\\nmiddle row\\nends with hunter3\\nlast row\\n'; exec sleep 60",
+    ]);
+    wait_for(|| {
+        tmux.tmux(&["capture-pane", "-p", "-t", pane.trim()])
+            .contains("last row")
+    });
+    tmux.set_option("@tmux-real-redact-patterns", "^PASSWORD=.*$||hunter3$");
+
+    tmux.run(&["post-now"]);
+    let capture = tmux.read("capture");
+    assert!(
+        capture.contains("first row\n[REDACTED]\nmiddle row\nends with [REDACTED]\nlast row\n"),
+        "{capture}"
+    );
+}
+
+#[test]
+fn sessions_are_excluded_by_name_or_id() {
+    let tmux = Fixture::new();
+    tmux.tmux(&["rename-session", "-t", &tmux.session_id, "a,b"]);
+    tmux.set_option(
+        "@tmux-real-exclude-sessions",
+        &format!("x, {}", tmux.session_id),
+    );
+    tmux.fails(&["post-now"], "session is excluded from capture: a,b");
+    tmux.tmux(&["rename-session", "-t", &tmux.session_id, "plain"]);
+    tmux.set_option("@tmux-real-exclude-sessions", "plain");
+    tmux.fails(&["post-now"], "session is excluded from capture: plain");
+    assert!(!tmux.root.path().join("calls").exists());
+    tmux.set_option("@tmux-real-exclude-sessions", "$999,other");
+    tmux.run(&["post-now"]);
+}
+
+#[test]
+fn option_values_may_span_lines_or_be_empty() {
+    let tmux = Fixture::new();
+    tmux.set_option("@tmux-real-interval-minutes", "");
+    tmux.set_option("@tmux-real-exclude-windows", "7,\n8,\n");
+    tmux.set_option("@tmux-real-exclude-panes", "bad\nentry");
+    tmux.fails(&["check"], "pane IDs such as %2: bad\nentry");
+    tmux.set_option("@tmux-real-exclude-panes", "");
+    assert_eq!(tmux.run(&["check"]), "configuration: valid\n");
+}
+
+#[test]
 fn malformed_exclusions_are_rejected_before_any_upload() {
     let tmux = Fixture::new();
     tmux.set_option("@tmux-real-exclude-windows", "secrets");
@@ -497,6 +554,31 @@ fn state_from_another_tmux_server_does_not_block_a_start() {
         serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
     assert_eq!(started["server_pid"].to_string(), tmux.server_pid);
     assert_ne!(started["scheduler_pid"], std::process::id());
+    tmux.run(&["stop"]);
+    tmux.wait_for_status("target_session: none");
+}
+
+#[test]
+fn reused_pid_on_the_same_server_does_not_block_a_start() {
+    let tmux = Fixture::new();
+    let read = || -> serde_json::Value {
+        serde_json::from_str(&fs::read_to_string(tmux.state_file()).unwrap()).unwrap()
+    };
+    tmux.run(&["start"]);
+    assert!(tmux.run(&["status"]).contains("scheduler: running"));
+    let mut state = read();
+    let daemon = state["scheduler_pid"].as_i64().unwrap();
+    // SAFETY: kill only sends a signal, here to the daemon that this test started.
+    assert_eq!(unsafe { libc::kill(daemon as i32, libc::SIGKILL) }, 0);
+    // This live test process stands in for a program that reused the scheduler PID.
+    state["scheduler_pid"] = std::process::id().into();
+    fs::write(tmux.state_file(), state.to_string()).unwrap();
+    tmux.wait_for_status("scheduler: stopped");
+
+    fs::write(tmux.state_file(), state.to_string()).unwrap();
+    tmux.run(&["start"]);
+    assert_ne!(read()["scheduler_pid"], std::process::id());
+    assert!(tmux.run(&["status"]).contains("scheduler: running"));
     tmux.run(&["stop"]);
     tmux.wait_for_status("target_session: none");
 }

@@ -39,7 +39,7 @@ pub fn cmd_status() -> Result<()> {
     tmux.verify_server()?;
     let paths = StatePaths::for_socket(tmux.socket_path())?;
     let mut locked = LockedState::open(&paths)?;
-    normalize_stale_state(&mut locked.state, tmux.server_pid());
+    normalize_stale_state(&mut locked.state, &paths, tmux.server_pid());
     locked.save()?;
 
     let state = &locked.state;
@@ -81,7 +81,7 @@ pub fn cmd_start() -> Result<()> {
     let paths = StatePaths::for_socket(tmux.socket_path())?;
     let mut locked = LockedState::open(&paths)?;
     let state = &mut locked.state;
-    normalize_stale_state(state, tmux.server_pid());
+    normalize_stale_state(state, &paths, tmux.server_pid());
 
     if state.scheduler_running && state.target_session_id.as_deref() == Some(&session.id) {
         return Ok(());
@@ -93,10 +93,11 @@ pub fn cmd_start() -> Result<()> {
 
     clear_state(state);
     // Hold the state lock across spawning and registration; the child reads it before doing work.
-    let mut child = spawn_daemon(&tmux, &session.id)?;
+    let mut child = spawn_daemon(&tmux, &session.id, state::lock_owner(&paths)?)?;
     state.server_pid = Some(tmux.server_pid());
     state.scheduler_running = true;
     state.scheduler_pid = Some(child.id());
+    state.owner_lock = true;
     set_target(state, &session);
     state.next_challenge_at = Some(next_challenge_at(&config));
     if let Err(error) = locked.save() {
@@ -110,10 +111,10 @@ pub fn cmd_start() -> Result<()> {
 pub fn cmd_once() -> Result<()> {
     let (tmux, config, session) = prepare_capture()?;
     let paths = StatePaths::for_socket(tmux.socket_path())?;
-    let deadline = {
+    let (deadline, _owner_lock) = {
         let mut locked = LockedState::open(&paths)?;
         let state = &mut locked.state;
-        normalize_stale_state(state, tmux.server_pid());
+        normalize_stale_state(state, &paths, tmux.server_pid());
         ensure!(
             !is_busy(state),
             "cannot run once while scheduler or challenge is already active or stopping"
@@ -121,9 +122,11 @@ pub fn cmd_once() -> Result<()> {
         clear_state(state);
         state.server_pid = Some(tmux.server_pid());
         state.challenge_pid = Some(std::process::id());
+        let owner_lock = state::lock_owner(&paths)?;
+        state.owner_lock = true;
         let deadline = begin_challenge(state, &session, config.grace_seconds);
         locked.save()?;
-        deadline
+        (deadline, owner_lock)
     };
 
     let result = run_challenge(&tmux, &paths, &session, deadline, config.grace_seconds);
@@ -136,7 +139,7 @@ pub fn cmd_skip() -> Result<()> {
     let paths = StatePaths::for_socket(tmux.socket_path())?;
     let target = {
         let mut locked = LockedState::open(&paths)?;
-        normalize_stale_state(&mut locked.state, tmux.server_pid());
+        normalize_stale_state(&mut locked.state, &paths, tmux.server_pid());
         ensure!(locked.state.active_challenge, "no active challenge to skip");
         ensure!(
             !locked.state.posting,
@@ -158,7 +161,7 @@ pub fn cmd_stop() -> Result<()> {
     let paths = StatePaths::for_socket(tmux.socket_path())?;
     let target = {
         let mut locked = LockedState::open(&paths)?;
-        normalize_stale_state(&mut locked.state, tmux.server_pid());
+        normalize_stale_state(&mut locked.state, &paths, tmux.server_pid());
         if !locked.state.scheduler_running && !locked.state.active_challenge {
             return locked.save();
         }
@@ -192,7 +195,7 @@ fn prepare_capture() -> Result<(TmuxClient, RuntimeConfig, Session)> {
     let session = tmux.current_session()?;
     config::ensure_defaults(&tmux)?;
     let config = RuntimeConfig::load(&tmux)?;
-    ensure_session_allowed(&config, &session.name)?;
+    ensure_session_allowed(&config, &session.id, &session.name)?;
     ensure_gh_ready(&config)?;
     Ok((tmux, config, session))
 }
@@ -247,7 +250,7 @@ fn run_daemon(tmux: &TmuxClient, paths: &StatePaths, session_id: &str) -> Result
         }
 
         let config = RuntimeConfig::load(tmux)?;
-        ensure_session_allowed(&config, &session.name)?;
+        ensure_session_allowed(&config, &session.id, &session.name)?;
         let deadline = {
             let mut locked = LockedState::open(paths)?;
             if !scheduler_is_active(&locked.state) {
@@ -398,6 +401,7 @@ fn clear_challenge(state: &mut StateFile) {
 fn clear_state(state: &mut StateFile) {
     clear_challenge(state);
     state.server_pid = None;
+    state.owner_lock = false;
     state.scheduler_running = false;
     state.scheduler_pid = None;
     state.target_session = None;
@@ -437,7 +441,7 @@ fn capture_and_post(
 ) -> Result<String> {
     tmux.verify_server()?;
     let name = tmux.session_name(session_id)?;
-    ensure_session_allowed(config, &name)?;
+    ensure_session_allowed(config, session_id, &name)?;
 
     let now = Local::now();
     let session = redact_metadata(&name, config);
@@ -547,15 +551,16 @@ fn ensure_gh_ready(config: &RuntimeConfig) -> Result<()> {
     Ok(())
 }
 
-fn ensure_session_allowed(config: &RuntimeConfig, session: &str) -> Result<()> {
+fn ensure_session_allowed(config: &RuntimeConfig, id: &str, name: &str) -> Result<()> {
+    // A session can be named like the ID of another one, so either match excludes it.
     ensure!(
-        !config.exclude_sessions.contains(session),
-        "session is excluded from capture: {session}"
+        !config.exclude_sessions.contains(name) && !config.exclude_sessions.contains(id),
+        "session is excluded from capture: {name}"
     );
     Ok(())
 }
 
-fn spawn_daemon(tmux: &TmuxClient, session_id: &str) -> Result<Child> {
+fn spawn_daemon(tmux: &TmuxClient, session_id: &str, owner_lock: fs::File) -> Result<Child> {
     let current_exe = env::current_exe().context("failed to resolve current executable")?;
     let mut command = Command::new(current_exe);
     command
@@ -563,7 +568,9 @@ fn spawn_daemon(tmux: &TmuxClient, session_id: &str) -> Result<Child> {
         .arg(format!("--socket-path={}", tmux.socket_path()))
         .arg(format!("--server-pid={}", tmux.server_pid()))
         .arg(format!("--target-session={session_id}"))
-        .stdin(Stdio::null())
+        // The daemon keeps its standard input, and so the lock, until it exits.
+        // Programs that it runs through Command::output do not inherit that input.
+        .stdin(owner_lock)
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     #[cfg(unix)]
@@ -663,12 +670,13 @@ fn append_log(paths: &StatePaths, message: &str) {
     }
 }
 
-fn normalize_stale_state(state: &mut StateFile, server_pid: u32) {
+fn normalize_stale_state(state: &mut StateFile, paths: &StatePaths, server_pid: u32) {
     let pid = state.scheduler_pid.or(state.challenge_pid);
-    // The recorded PID can belong to an unrelated process once its tmux server is gone.
-    // State without a server PID is judged by its owner alone.
+    // The recorded PID can belong to an unrelated process once its owner or tmux server is gone.
+    // State from older versions without these fields is judged by the PID alone.
     if state.server_pid.is_some_and(|pid| pid != server_pid)
         || pid.is_some_and(|pid| !pid_is_alive(pid))
+        || (state.owner_lock && state::owner_has_exited(paths))
         || (pid.is_none() && (state.scheduler_running || state.active_challenge))
     {
         clear_state(state);
@@ -700,7 +708,7 @@ mod tests {
     use super::{
         normalize_capture, normalize_stale_state, redact_capture, sanitize_inline, summarize_error,
     };
-    use crate::state::StateFile;
+    use crate::state::{lock_owner, StateFile, StatePaths};
 
     #[test]
     fn stale_state_is_bound_to_the_tmux_server() {
@@ -711,13 +719,53 @@ mod tests {
             last_gist_url: Some("url".to_owned()),
             ..StateFile::default()
         };
+        let (_dir, paths) = temporary_paths();
         for (recorded, survives) in [(Some(7), true), (None, true), (Some(8), false)] {
             let mut state = running(recorded);
-            normalize_stale_state(&mut state, 7);
+            normalize_stale_state(&mut state, &paths, 7);
             assert_eq!(state.scheduler_running, survives, "{recorded:?}");
             assert_eq!(state.scheduler_pid.is_some(), survives, "{recorded:?}");
             assert!(state.last_gist_url.is_some());
         }
+    }
+
+    #[test]
+    fn stale_state_is_bound_to_the_owner_lock() {
+        let (_dir, paths) = temporary_paths();
+        let survives = |owner_lock| {
+            // This live test process stands in for a program that reused the PID.
+            let mut state = StateFile {
+                server_pid: Some(7),
+                active_challenge: true,
+                challenge_pid: Some(std::process::id()),
+                owner_lock,
+                ..StateFile::default()
+            };
+            normalize_stale_state(&mut state, &paths, 7);
+            state.active_challenge
+        };
+        assert!(survives(true), "a missing lock file proves nothing");
+        let former = lock_owner(&paths).unwrap();
+        assert!(survives(true));
+        // A new owner does not wait for a former one that is still exiting.
+        let owner = lock_owner(&paths).unwrap();
+        drop(former);
+        assert!(survives(true));
+        drop(owner);
+        assert!(!survives(true));
+        assert!(survives(false), "older versions did not hold the lock");
+    }
+
+    fn temporary_paths() -> (tempfile::TempDir, StatePaths) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = |name| dir.path().join(name);
+        let paths = StatePaths {
+            state_path: path("json"),
+            lock_path: path("lock"),
+            owner_path: path("owner"),
+            log_path: path("log"),
+        };
+        (dir, paths)
     }
 
     #[test]
