@@ -41,6 +41,10 @@ jobs:
         with:
           persist-credentials: false
       - uses: cachix/install-nix-action@v32.1.1
+      - uses: nix-community/cache-nix-action@v7.0.2
+        with:
+          primary-key: nix-release-check-${{ runner.os }}-${{ hashFiles('flake.nix', 'flake.lock') }}
+          restore-prefixes-first-match: nix-${{ runner.os }}-
       - name: Choose version
         id: version
         env:
@@ -141,6 +145,11 @@ jobs:
           esac
       - uses: cachix/install-nix-action@v32.1.1
         if: steps.registry.outputs.publish == 'true'
+      - uses: nix-community/cache-nix-action@v7.0.2
+        if: steps.registry.outputs.publish == 'true'
+        with:
+          primary-key: nix-release-publish-${{ runner.os }}-${{ hashFiles('flake.nix', 'flake.lock') }}
+          restore-prefixes-first-match: nix-${{ runner.os }}-
       - name: Prepare the development shell
         if: steps.registry.outputs.publish == 'true'
         run: nix develop --command true
